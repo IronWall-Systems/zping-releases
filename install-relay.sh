@@ -1,168 +1,260 @@
 #!/usr/bin/env bash
+# ZPing Game Server Relay — one-line VPS installer.
 #
-# install-relay.sh — One-line installer for the PingLess Relay Server.
+#   curl -fsSL https://raw.githubusercontent.com/IronWall-Systems/zping-releases/main/install-relay.sh \
+#     | sudo bash -s -- --secret <SHARED_TOKEN> [--relay-auth-secret <HMAC_SECRET>]
 #
-# Turns any fresh Debian/Ubuntu 64-bit VPS into a PingLess Relay node:
-#   curl -sSL https://raw.githubusercontent.com/<OWNER>/pingless-releases/main/install-relay.sh | sudo bash
+# The relay is a pure userspace forwarder: `smoltcp` terminates every client
+# TCP connection and UDP flows are re-originated with ordinary sockets. The
+# host needs **no** TUN device, no `ip_forward`, no `rp_filter`, no
+# MASQUERADE/FORWARD/NAT rules and no `warp-cli`. This installer binds the
+# three UDP ports directly and removes any state left by older releases.
 #
-# What it does:
-#   * Verifies root + Debian/Ubuntu x86_64
-#   * Downloads the latest pingless-relay-linux-amd64 to /usr/local/bin/pingless-relay
-#   * Applies kernel tuning (ip_forward, tcp_bbr, UDP buffers)
-#   * Configures persistent iptables NAT/MASQUERADE + firewall rules
-#   * Creates and starts pingless-relay.service (Restart=always, LimitNOFILE=65535)
-#   * Prints a clean active status summary
-#
+# Options:
+#   --secret TOKEN           shared token, must match the client (required)
+#   --relay-auth-secret KEY  HMAC-SHA256 secret for relay token verification (optional)
+#   --port N                 framed tunnel port    (default 44354)
+#   --stun-port N            STUN-mimic port       (default 3478)
+#   --dns-port N             UDP/53 Smart lane + arm probe (default 53, 0 disables)
+#   --mtu N                  tunnel MTU            (default 1360)
+#   --binary PATH            install a locally built binary instead of downloading
+#   --uninstall              stop and remove everything this script installs
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-RELAY_BIN="pingless-relay-linux-amd64"
-RELAY_PATH="/usr/local/bin/pingless-relay"
-RELAY_USER="root"
-RELAY_GROUP="root"
-RELAY_DIR="/etc/pingless-relay"
-RELAY_SERVICE="/etc/systemd/system/pingless-relay.service"
-SYSCTL_CONF="/etc/sysctl.d/99-pingless-relay.conf"
-IPTABLES_CONF="/etc/iptables/rules.v4"
-TOKEN_FILE="${RELAY_DIR}/relay.token"
-DEV_IF="tun1"
-DNS_PORT="44354"
+UNIT_NAME="zping-relay"
+BIN_PATH="/usr/local/bin/zping-relay"
+CONF_PATH="/etc/zping-relay.conf"
+SYSCTL_FILE="/etc/sysctl.d/99-zping.conf"
+TUN_SCRIPT="/usr/local/bin/zping-tun.sh"
+LEGACY_CONF_DIR="/etc/zping-relay"
+RELEASES="https://github.com/IronWall-Systems/zping-releases/releases/latest/download"
+RULE_TAG="zping"
+
+SECRET=""
+RELAY_AUTH_SECRET=""
+PORT="44354"
 STUN_PORT="3478"
+DNS53_PORT="53"
+MTU="1360"
+BINARY=""
+UNINSTALL="no"
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-log()  { printf '\n[install-relay] %s\n' "$*"; }
-err()  { printf '[install-relay] ERROR: %s\n' "$*" >&2; exit 1; }
-ok()   { printf '[install-relay] ✔ %s\n' "$*"; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --secret)           SECRET="${2:-}"; shift 2 ;;
+    --relay-auth-secret) RELAY_AUTH_SECRET="${2:-}"; shift 2 ;;
+    --port)             PORT="${2:-}"; shift 2 ;;
+    --stun-port)        STUN_PORT="${2:-}"; shift 2 ;;
+    --dns-port)         DNS53_PORT="${2:-}"; shift 2 ;;
+    --mtu)              MTU="${2:-}"; shift 2 ;;
+    --binary)           BINARY="${2:-}"; shift 2 ;;
+    --uninstall)        UNINSTALL="yes"; shift ;;
+    -h|--help)          sed -n '2,27p' "$0"; exit 0 ;;
+    *) echo "install-relay: unknown option '$1'" >&2; exit 2 ;;
+  esac
+done
 
-need_root() {
-    if [ "$(id -u)" -ne 0 ]; then
-        err "This script must be run as root (use sudo)."
-    fi
+if [ "$(id -u)" -ne 0 ]; then
+  echo "install-relay: run as root (sudo bash ...)" >&2
+  exit 1
+fi
+
+log() { echo "install-relay: $*"; }
+
+# --- legacy iptables cleanup -------------------------------------------------
+# Older releases added zping-tagged rules plus tun1 forwarding/NAT, some
+# without a comment. Remove every rule that mentions zping, tun1, the old
+# 10.99.0.0/24 tunnel subnet, or the old blanket MASQUERADE on the egress NIC.
+# Docker rules and anything else on the host are left untouched.
+purge_legacy_firewall() {
+  local table egress
+  egress="$(egress_nic || true)"
+  for table in filter nat mangle raw; do
+    iptables-save -t "$table" 2>/dev/null | awk -v e="$egress" '
+      /^-A / {
+        line = $0
+        old_masq = (line ~ /^-A POSTROUTING / && line ~ /-j MASQUERADE/ && e != "" && line ~ ("-o " e " "))
+        if (line ~ /zping/ || line ~ /tun1/ || line ~ /10\.99\.0\.0\/24/ ||
+            line ~ /--to-port 44354/ || old_masq)
+          print substr(line, 4)
+      }' | while read -r chain rest; do
+        [ -n "$chain" ] || continue
+        # shellcheck disable=SC2086
+        iptables -t "$table" -D "$chain" $rest 2>/dev/null || true
+      done || true
+  done
 }
 
-need_debian_ubuntu_x86_64() {
-    local os arch
-    os="$(. /etc/os-release 2>/dev/null && echo "${ID:-}")"
-    arch="$(uname -m)"
-    case "${os}" in
-        ubuntu|debian) ;;
-        *) err "Unsupported OS: ${os} (Debian/Ubuntu required)." ;;
-    esac
-    case "${arch}" in
-        x86_64) ;;
-        *) err "Unsupported architecture: ${arch} (x86_64 required)." ;;
-    esac
-    ok "Platform confirmed: ${os} ${arch}"
+purge_legacy_network() {
+  ip link show tun1 >/dev/null 2>&1 && ip link del tun1 2>/dev/null || true
+  ip link show CloudflareWARP >/dev/null 2>&1 && ip link del CloudflareWARP 2>/dev/null || true
+  ip link show warp0 >/dev/null 2>&1 && ip link del warp0 2>/dev/null || true
 }
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-main() {
-    need_root
-    need_debian_ubuntu_x86_64
+# Old docs asked users to allow all traffic on the now-deleted TUN device.
+# Those ufw rules are inert but confuse `ufw status`; remove both families.
+purge_legacy_ufw() {
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status 2>/dev/null | grep -q "^Status: active" || return 0
+  ufw --force delete allow in on tun1 >/dev/null 2>&1 || true
+}
 
-    # --- Resolve the latest release asset URL -------------------------------
-    log "Resolving latest PingLess relay release..."
-    RELEASES_API="https://api.github.com/repos/${GITHUB_OWNER:-IronWall-Systems}/pingless-releases/releases/latest"
-    ASSET_URL="$(curl -sSL "${RELEASES_API}" | grep -o "https://github.com/${GITHUB_OWNER:-IronWall-Systems}/pingless-releases/releases/download/[^\" ]*${RELAY_BIN}[^\" ]*" | head -1)"
-    if [ -z "${ASSET_URL}" ]; then
-        err "Could not locate ${RELAY_BIN} in the latest GitHub release. Set GITHUB_OWNER env var if needed."
-    fi
-    ok "Found release asset: ${ASSET_URL}"
+# Stop, disable and remove Cloudflare WARP if it is present. The relay no
+# longer needs it, and a half-working warp-svc only causes DNS surprises.
+purge_warp() {
+  systemctl stop warp-svc >/dev/null 2>&1 || true
+  systemctl disable warp-svc >/dev/null 2>&1 || true
+  if command -v dpkg >/dev/null 2>&1 && dpkg -s cloudflare-warp >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y cloudflare-warp >/dev/null 2>&1 || true
+    log "purged cloudflare-warp (apt)"
+  elif command -v rpm >/dev/null 2>&1 && rpm -q cloudflare-warp >/dev/null 2>&1; then
+    rpm -e cloudflare-warp >/dev/null 2>&1 || true
+    log "purged cloudflare-warp (rpm)"
+  fi
+  rm -rf /var/lib/cloudflare-warp /etc/cloudflare-warp 2>/dev/null || true
+}
 
-    # --- Download binary ----------------------------------------------------
-    log "Downloading ${RELAY_BIN}..."
-    curl -sSL -o "/tmp/${RELAY_BIN}" "${ASSET_URL}"
-    install -m 0755 -o root -g root "/tmp/${RELAY_BIN}" "${RELAY_PATH}"
-    rm -f "/tmp/${RELAY_BIN}"
-    ok "Installed ${RELAY_PATH}"
+# Geo/WARP data left by old builds (geosite.dat, warp-domains.txt, ...).
+purge_legacy_data() {
+  rm -rf "$LEGACY_CONF_DIR" 2>/dev/null || true
+  rm -f /etc/zping-relay/geo/*.dat /etc/zping-relay/*.dat 2>/dev/null || true
+  rm -f /etc/zping-relay/warp-domains.txt 2>/dev/null || true
+  rm -f /usr/local/share/zping-relay/*.dat 2>/dev/null || true
+}
 
-    # --- Create unprivileged service user -----------------------------------
-    if ! id "${RELAY_USER}" >/dev/null 2>&1; then
-        useradd --system --no-create-home --shell /usr/sbin/nologin "${RELAY_USER}"
-    fi
-    ok "Service user ${RELAY_USER} ready"
+egress_nic() {
+  ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}'
+}
 
-    # --- Config directory + token ------------------------------------------
-    mkdir -p "${RELAY_DIR}"
-    if [ ! -f "${TOKEN_FILE}" ]; then
-        TOKEN="$(head -c 32 /dev/urandom | base64 | tr -d '=+/' | cut -c1-32)"
-        printf '%s\n' "${TOKEN}" > "${TOKEN_FILE}"
-        chmod 600 "${TOKEN_FILE}"
-    fi
-    TOKEN="$(cat "${TOKEN_FILE}")"
-    ok "Relay token stored at ${TOKEN_FILE}"
+# --- uninstall ---------------------------------------------------------------
+if [ "$UNINSTALL" = "yes" ]; then
+  log "uninstalling"
+  systemctl stop "$UNIT_NAME" 2>/dev/null || true
+  systemctl disable "$UNIT_NAME" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$UNIT_NAME.service" "$CONF_PATH" "$SYSCTL_FILE" "$TUN_SCRIPT"
+  systemctl daemon-reload
+  purge_legacy_firewall
+  purge_legacy_network
+  purge_legacy_ufw
+  log "done (the $BIN_PATH binary was left in place; remove it manually if wanted)"
+  exit 0
+fi
 
-    # --- Kernel tuning ------------------------------------------------------
-    cat > "${SYSCTL_CONF}" <<SYSCTL_EOF
-# PingLess Relay kernel tuning
-net.ipv4.ip_forward=1
-net.ipv4.conf.all.forwarding=1
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
-net.ipv4.udp_mem_min=131072
-net.ipv4.udp_mem=262144 524288 1048576
-net.ipv4.tcp_congestion_control=bbr
-net.core.default_qdisc=fq
-SYSCTL_EOF
-    sysctl -p "${SYSCTL_CONF}" >/dev/null 2>&1 || true
-    ok "Kernel tuning applied (${SYSCTL_CONF})"
+# --- install -----------------------------------------------------------------
+if [ -z "$SECRET" ]; then
+  echo "install-relay: --secret <token> is required (must match the client's relay token)" >&2
+  exit 2
+fi
+for p in "$PORT" "$STUN_PORT" "$DNS53_PORT"; do
+  case "$p" in (*[!0-9]* | "") echo "install-relay: bad port '$p'" >&2; exit 2 ;; esac
+done
 
-    # --- Persistent iptables + firewall ------------------------------------
-    if command -v iptables-save >/dev/null 2>&1; then
-        mkdir -p /etc/iptables 2>/dev/null || true
-        iptables -t nat -A POSTROUTING -o "$(ip -o -4 route show to default | awk '{print $5}')" -j MASQUERADE 2>/dev/null || true
-        iptables -A FORWARD -i "${DEV_IF}" -j ACCEPT 2>/dev/null || true
-        iptables -A FORWARD -o "${DEV_IF}" -j ACCEPT 2>/dev/null || true
-        iptables -A INPUT -p udp --dport "${STUN_PORT}" -j ACCEPT 2>/dev/null || true
-        iptables -A INPUT -p udp --dport "${DNS_PORT}" -j ACCEPT 2>/dev/null || true
-        iptables-save > "${IPTABLES_CONF}" 2>/dev/null || true
-        ok "iptables NAT/MASQUERADE + firewall rules configured"
-    fi
+# 1. binary
+if [ -n "$BINARY" ]; then
+  [ -x "$BINARY" ] || { echo "install-relay: --binary '$BINARY' not found" >&2; exit 1; }
+  install -m 0755 "$BINARY" "$BIN_PATH"
+  log "installed binary from $BINARY"
+else
+  log "downloading $RELEASES/zping-relay-linux-x86_64"
+  TMP="$(mktemp)"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL -o "$TMP" "$RELEASES/zping-relay-linux-x86_64"
+  else
+    wget -qO "$TMP" "$RELEASES/zping-relay-linux-x86_64"
+  fi
+  install -m 0755 "$TMP" "$BIN_PATH"
+  rm -f "$TMP"
+  log "installed $BIN_PATH"
+fi
+"$BIN_PATH" --help >/dev/null || { echo "install-relay: binary is not runnable on this host" >&2; exit 1; }
 
-    # --- systemd service ----------------------------------------------------
-    cat > "${RELAY_SERVICE}" <<SERVICE_EOF
+# 2. remove everything the old TUN/WARP design left behind
+purge_warp
+purge_legacy_data
+purge_legacy_network
+purge_legacy_firewall
+purge_legacy_ufw
+rm -f "$SYSCTL_FILE" "$TUN_SCRIPT"
+log "purged legacy WARP, Geo, TUN and iptables state"
+
+# 3. config (root-only, never in the unit file itself)
+cat > "$CONF_PATH" <<EOF
+# zping relay ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â managed by install-relay.sh
+PLG_PORT=$PORT
+PLG_STUN_PORT=$STUN_PORT
+PLG_DNS_PORT=$DNS53_PORT
+PLG_MTU=$MTU
+PLG_TOKEN=$SECRET
+RELAY_AUTH_SECRET=$RELAY_AUTH_SECRET
+EOF
+chmod 0600 "$CONF_PATH"
+log "wrote $CONF_PATH"
+
+# 4. free UDP/53 if systemd-resolved owns it (its stub binds 127.0.0.53:53)
+if [ "$DNS53_PORT" = "53" ] && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+  mkdir -p /etc/systemd/resolved.conf.d
+  cat > /etc/systemd/resolved.conf.d/99-zping.conf <<'EOF'
+# zping relay binds UDP/53 directly.
+[Resolve]
+DNSStubListener=no
+EOF
+  systemctl restart systemd-resolved 2>/dev/null || true
+  log "disabled systemd-resolved stub listener so the relay can bind UDP/53"
+fi
+
+# 5. systemd unit – a single userspace process, no helper scripts
+cat > "/etc/systemd/system/$UNIT_NAME.service" <<EOF
 [Unit]
-Description=PingLess Relay Server
-After=network.target
-Wants=network.target
+Description=zping Game Server Relay (userspace forwarder)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=${RELAY_USER}
-Group=${RELAY_GROUP}
-ExecStart=${RELAY_PATH} --dev ${DEV_IF} --port ${DNS_PORT} --stun-port ${STUN_PORT} --token ${TOKEN} --stats 30
+EnvironmentFile=$CONF_PATH
+ExecStart=$BIN_PATH --port \${PLG_PORT} --stun-port \${PLG_STUN_PORT} --dns-port \${PLG_DNS_PORT} --token \${PLG_TOKEN} --stats 60 --mtu \${PLG_MTU}
+Environment=RELAY_AUTH_SECRET=\${RELAY_AUTH_SECRET}
 Restart=always
-RestartSec=5
-LimitNOFILE=65535
+RestartSec=2
 NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target
-SERVICE_EOF
-    systemctl daemon-reload
-    systemctl enable --now pingless-relay.service
-    ok "Service installed and started (pingless-relay.service)"
+EOF
+systemctl daemon-reload
+systemctl enable "$UNIT_NAME" >/dev/null 2>&1
+systemctl restart "$UNIT_NAME"
+log "service $UNIT_NAME running (restart=always)"
 
-    # --- Status summary -----------------------------------------------------
-    log "==================== PingLess Relay ===================="
-    systemctl is-active pingless-relay.service >/dev/null 2>&1 && \
-        printf '  Status:    \033[32mACTIVE\033[0m\n' || \
-        printf '  Status:    \033[31mINACTIVE\033[0m\n'
-    systemctl is-enabled pingless-relay.service >/dev/null 2>&1 && \
-        printf '  Enabled:   \033[32mYES\033[0m\n' || \
-        printf '  Enabled:   \033[31mNO\033[0m\n'
-    printf '  Binary:    %s\n' "${RELAY_PATH}"
-    printf '  Token:     %s (keep secret)\n' "${TOKEN}"
-    printf '  TUN dev:   %s\n' "${DEV_IF}"
-    printf '  Listen:    UDP/${DNS_PORT} + UDP/${STUN_PORT}\n'
-    printf '  Logs:      journalctl -u pingless-relay -f\n'
-    log "========================================================"
-}
+# 6. firewall: only SSH + the relay UDP ports, no NAT/FORWARD at all
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+  ufw allow 22/tcp >/dev/null 2>&1 || true
+  ufw allow "$STUN_PORT"/udp >/dev/null 2>&1 || true
+  ufw allow "$PORT"/udp >/dev/null 2>&1 || true
+  [ "$DNS53_PORT" = "0" ] || ufw allow "$DNS53_PORT"/udp >/dev/null 2>&1 || true
+  ufw allow 27000:30000/udp >/dev/null 2>&1 || true
+  log "opened SSH and UDP $STUN_PORT/$PORT/$DNS53_PORT + 27000:30000/udp via ufw"
+else
+  ensure_input() { # ensure_input <proto> <port>
+    local proto="$1" port="$2"
+    iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null && return 0
+    iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT \
+      -m comment --comment "$RULE_TAG" 2>/dev/null || true
+  }
+  ensure_input tcp 22
+  ensure_input udp "$STUN_PORT"
+  ensure_input udp "$PORT"
+  [ "$DNS53_PORT" = "0" ] || ensure_input udp "$DNS53_PORT"
+  iptables -C INPUT -p udp --dport 27000:30000 -j ACCEPT 2>/dev/null \
+    || iptables -I INPUT 1 -p udp --dport 27000:30000 -j ACCEPT \
+         -m comment --comment "$RULE_TAG" 2>/dev/null || true
+  iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+    || iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT \
+         -m comment --comment "$RULE_TAG" 2>/dev/null || true
+  log "opened SSH and UDP $STUN_PORT/$PORT/$DNS53_PORT + 25000:30000/udp via iptables INPUT"
+fi
 
-main "$@"
+log "all set – userspace forwarding, no TUN and no NAT:"
+log "  port=$PORT stun=$STUN_PORT dns=$DNS53_PORT mtu=$MTU"
+log "  dynamic lane pool: 27000-30000/udp (3-5 ports per session)"
+systemctl --no-pager status "$UNIT_NAME" | head -5 || true
