@@ -25,10 +25,10 @@ Get the latest installers from [GitHub Releases](https://github.com/IronWall-Sys
 
 | Platform | Files |
 |----------|-------|
-| **Windows** | `ZPing_*_x64-setup.exe` (NSIS installer)<br>`ZPing_*_x64_en-US.msi` (MSI installer) |
-| **Android** | `ZPing-0.1.11-android-unsigned.apk` (Universal release APK, unsigned — requires signing before Play Store sideload/install) |
+| **Windows** | `ZPing-windows-x86_64-setup.exe` (NSIS installer)<br>`ZPing-windows-x86_64.msi` (MSI installer) |
+| **Android** | `app-universal-release.apk` (signed universal APK: arm64-v8a, armeabi-v7a, x86, x86_64) |
 
-> **Note:** Replace `*` with the version number (e.g., `0.1.11`). Always verify SHA256 checksums from `SHA256SUMS.txt` in the release assets.
+> **Note:** Asset names are stable across releases. Always verify SHA256 checksums from `SHA256SUMS.txt` in the release assets.
 
 ### Installation & Usage
 
@@ -131,8 +131,8 @@ Get the latest installers from [GitHub Releases](https://github.com/IronWall-Sys
 
 | Платформа | Файлы |
 |-----------|-------|
-| **Windows** | `ZPing_*_x64-setup.exe` (NSIS установщик)<br>`ZPing_*_x64_en-US.msi` (MSI установщик) |
-| **Android** | `app-universal-release.apk` (Universal APK, требует подписи для Play Store) |
+| **Windows** | `ZPing-windows-x86_64-setup.exe` (NSIS installer)<br>`ZPing-windows-x86_64.msi` (MSI installer) |
+| **Android** | `app-universal-release.apk` (signed universal APK: arm64-v8a, armeabi-v7a, x86, x86_64) |
 
 > **Примечание:** Замените `*` на номер версии (например, `0.1.11`). Всегда проверяйте SHA256 контрольные суммы из `SHA256SUMS.txt` в активах релиза.
 
